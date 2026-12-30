@@ -1,3 +1,4 @@
+import redis
 import json
 import psycopg2
 import threading
@@ -13,6 +14,7 @@ DB_CONFIG = {
 }
 db_pool = pool.ThreadedConnectionPool(minconn=5, maxconn=20, **DB_CONFIG)
 pool_semaphore = threading.Semaphore(20)
+cache = redis.Redis(host="127.0.0.1", port=6379, decode_responses=True)
 
 def init_db():
     conn = psycopg2.connect(**DB_CONFIG)
@@ -42,24 +44,38 @@ class KiranaHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         # Simulate the same heavy task as before
         total = sum(i * i for i in range(100_000))
-        
-        with pool_semaphore:
-            conn = db_pool.getconn()
-            try:
-                cur = conn.cursor()
-                cur.execute("SELECT id, name, price FROM products")
-                rows = cur.fetchall()
-                cur.close()
-            finally:
-                db_pool.putconn(conn)
 
-        products = [{"id": r[0], "name": r[1], "price": r[2]} for r in rows]
+        cached_products = cache.get("products_list")
+
+        if cached_products:
+            products = json.loads(cached_products)
+            source = "redis-cache"
+        else:
+            with pool_semaphore:
+                conn = db_pool.getconn()
+                try:
+                    cur = conn.cursor()
+                    cur.execute("SELECT id, name, price FROM products")
+                    rows = cur.fetchall()
+                    cur.close()
+                finally:
+                    db_pool.putconn(conn)
+
+            products = [{"id": r[0], "name": r[1], "price": r[2]} for r in rows]
+            cache.set("products_list", json.dumps(products), ex=30)
+            source = "postgres-db"
 
         self.send_response(200)
         self.send_header("Content-type", "application/json")
         self.end_headers()
-        response = {"store": "kirana-ai v2 (postgres)", "products": products, "check": total}
+        response = {
+            "store": "kirana-ai v3 (redis + postgres)",
+            "source": source,
+            "products": products,
+            "check": total,
+        }
         self.wfile.write(json.dumps(response).encode())
+
 
 class KiranaServer(ThreadingHTTPServer):
     request_queue_size = 512
