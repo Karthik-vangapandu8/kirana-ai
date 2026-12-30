@@ -1,5 +1,7 @@
 import json
 import psycopg2
+import threading
+from psycopg2 import pool
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 DB_CONFIG = {
@@ -9,6 +11,8 @@ DB_CONFIG = {
     "user": "kirana",
     "password": "kiranapass",
 }
+db_pool = pool.ThreadedConnectionPool(minconn=5, maxconn=20, **DB_CONFIG)
+pool_semaphore = threading.Semaphore(20)
 
 def init_db():
     conn = psycopg2.connect(**DB_CONFIG)
@@ -38,13 +42,16 @@ class KiranaHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         # Simulate the same heavy task as before
         total = sum(i * i for i in range(100_000))
-
-        conn = psycopg2.connect(**DB_CONFIG)
-        cur = conn.cursor()
-        cur.execute("SELECT id, name, price FROM products")
-        rows = cur.fetchall()
-        cur.close()
-        conn.close()
+        
+        with pool_semaphore:
+            conn = db_pool.getconn()
+            try:
+                cur = conn.cursor()
+                cur.execute("SELECT id, name, price FROM products")
+                rows = cur.fetchall()
+                cur.close()
+            finally:
+                db_pool.putconn(conn)
 
         products = [{"id": r[0], "name": r[1], "price": r[2]} for r in rows]
 
@@ -55,7 +62,7 @@ class KiranaHandler(BaseHTTPRequestHandler):
         self.wfile.write(json.dumps(response).encode())
 
 class KiranaServer(ThreadingHTTPServer):
-    request_queue_size = 128
+    request_queue_size = 512
 
 if __name__ == "__main__":
     init_db()
