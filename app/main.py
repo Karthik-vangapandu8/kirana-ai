@@ -1,0 +1,64 @@
+import json
+import psycopg2
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+DB_CONFIG = {
+    "host": "127.0.0.1",
+    "port": 5433,
+    "dbname": "kirana_db",
+    "user": "kirana",
+    "password": "kiranapass",
+}
+
+def init_db():
+    conn = psycopg2.connect(**DB_CONFIG)
+    cur = conn.cursor()
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS products (
+            id SERIAL PRIMARY KEY,
+            name TEXT NOT NULL,
+            price INTEGER NOT NULL
+        )
+    """)
+    cur.execute("SELECT COUNT(*) FROM products")
+    if cur.fetchone()[0] == 0:
+        cur.executemany(
+            "INSERT INTO products (name, price) VALUES (%s, %s)",
+            [
+                ("Maggi Noodles", 14),
+                ("Aashirvaad Atta 5kg", 240),
+                ("Tata Salt 1kg", 28),
+            ],
+        )
+    conn.commit()
+    cur.close()
+    conn.close()
+
+class KiranaHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        # Simulate the same heavy task as before
+        total = sum(i * i for i in range(100_000))
+
+        conn = psycopg2.connect(**DB_CONFIG)
+        cur = conn.cursor()
+        cur.execute("SELECT id, name, price FROM products")
+        rows = cur.fetchall()
+        cur.close()
+        conn.close()
+
+        products = [{"id": r[0], "name": r[1], "price": r[2]} for r in rows]
+
+        self.send_response(200)
+        self.send_header("Content-type", "application/json")
+        self.end_headers()
+        response = {"store": "kirana-ai v2 (postgres)", "products": products, "check": total}
+        self.wfile.write(json.dumps(response).encode())
+
+class KiranaServer(ThreadingHTTPServer):
+    request_queue_size = 128
+
+if __name__ == "__main__":
+    init_db()
+    server = KiranaServer(("127.0.0.1", 8000), KiranaHandler)
+    print("kirana-ai v2 running at http://127.0.0.1:8000 ...")
+    server.serve_forever()
