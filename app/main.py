@@ -1,3 +1,4 @@
+import sys
 import redis
 import json
 import psycopg2
@@ -12,9 +13,12 @@ DB_CONFIG = {
     "user": "kirana",
     "password": "kiranapass",
 }
+
 db_pool = pool.ThreadedConnectionPool(minconn=5, maxconn=20, **DB_CONFIG)
 pool_semaphore = threading.Semaphore(20)
 cache = redis.Redis(host="127.0.0.1", port=6379, decode_responses=True)
+PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8000
+
 
 def init_db():
     conn = psycopg2.connect(**DB_CONFIG)
@@ -39,6 +43,7 @@ def init_db():
     conn.commit()
     cur.close()
     conn.close()
+
 
 class KiranaHandler(BaseHTTPRequestHandler):
     def do_GET(self):
@@ -69,7 +74,8 @@ class KiranaHandler(BaseHTTPRequestHandler):
         self.send_header("Content-type", "application/json")
         self.end_headers()
         response = {
-            "store": "kirana-ai v3 (redis + postgres)",
+            "store": "kirana-ai v4 (multi-server + redis + postgres)",
+            "server_port": PORT,
             "source": source,
             "products": products,
             "check": total,
@@ -80,8 +86,9 @@ class KiranaHandler(BaseHTTPRequestHandler):
 class KiranaServer(ThreadingHTTPServer):
     request_queue_size = 512
 
+
 if __name__ == "__main__":
     init_db()
-    server = KiranaServer(("127.0.0.1", 8000), KiranaHandler)
-    print("kirana-ai v2 running at http://127.0.0.1:8000 ...")
+    server = KiranaServer(("127.0.0.1", PORT), KiranaHandler)
+    print(f"kirana-ai v4 running at http://127.0.0.1:{PORT} ...")
     server.serve_forever()
