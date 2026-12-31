@@ -1,146 +1,75 @@
 import asyncio
-import json
-import os
-import threading
 import time
-import psycopg2
-from psycopg2 import pool
-import redis
-from dotenv import load_dotenv
-from fastapi import FastAPI, Query
-from google import genai
+from fastapi import FastAPI, HTTPException, Query
 
-load_dotenv()
+import ai_cache
+import config
+from db import fetch_products_with_cache
 
-app = FastAPI(title="kirana-ai", version="0.5.0")
-client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
-
-DB_CONFIG = {
-    "host": "127.0.0.1",
-    "port": 5433,
-    "dbname": "kirana_db",
-    "user": "kirana",
-    "password": "kiranapass",
-}
-
-db_pool = pool.ThreadedConnectionPool(minconn=5, maxconn=20, **DB_CONFIG)
-pool_semaphore = threading.Semaphore(20)
-cache = redis.Redis(host="127.0.0.1", port=6379, decode_responses=True)
-PORT = int(os.getenv("PORT", "8000"))
+app = FastAPI(title="Kirana AI Backend", version="0.6.0")
 
 
-def init_db():
-    conn = psycopg2.connect(**DB_CONFIG)
-    cur = conn.cursor()
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS products (
-            id SERIAL PRIMARY KEY,
-            name TEXT NOT NULL,
-            price INTEGER NOT NULL
-        )
-    """)
-    cur.execute("SELECT COUNT(*) FROM products")
-    if cur.fetchone()[0] == 0:
-        cur.executemany(
-            "INSERT INTO products (name, price) VALUES (%s, %s)",
-            [
-                ("Maggi Noodles", 14),
-                ("Aashirvaad Atta 5kg", 240),
-                ("Tata Salt 1kg", 28),
-            ],
-        )
-    conn.commit()
-    cur.close()
-    conn.close()
+@app.get("/health")
+def health():
+    return {"status": "ok", "server_port": config.PORT, "version": "0.6.0"}
 
 
-init_db()
-
-
-def fetch_products_with_cache():
-    cached = cache.get("products_list")
-    if cached:
-        return json.loads(cached), "redis-cache"
-
-    with pool_semaphore:
-        conn = db_pool.getconn()
-        try:
-            cur = conn.cursor()
-            cur.execute("SELECT id, name, price FROM products")
-            rows = cur.fetchall()
-            cur.close()
-        finally:
-            db_pool.putconn(conn)
-
-    products = [{"id": r[0], "name": r[1], "price": r[2]} for r in rows]
-    cache.set("products_list", json.dumps(products), ex=30)
-    return products, "postgres-db"
-
-
-@app.get("/")
 @app.get("/products")
 def get_products():
-    products, source = fetch_products_with_cache()
-    return {
-        "store": "kirana-ai v5 (fastapi + redis + postgres)",
-        "server_port": PORT,
-        "source": source,
-        "products": products,
-    }
+    start = time.time()
+    try:
+        products, source = fetch_products_with_cache()
+        return {
+            "source": source,
+            "server_port": config.PORT,
+            "latency_ms": round((time.time() - start) * 1000, 2),
+            "products": products,
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.get("/ask")
 async def ask_assistant(q: str = Query(..., description="Customer shopping question")):
     start = time.time()
+    normalized_q = q.strip().lower()
 
-    # 1. Check Redis prompt cache first
-    cache_key = f"ask_cache:{q.strip().lower()}"
-    cached_answer = cache.get(cache_key)
+    # Tier 1: Exact Redis cache hit (~5 ms, 0 API calls)
+    cached_answer = ai_cache.get_exact_cached_answer(normalized_q)
     if cached_answer:
         return {
             "question": q,
             "answer": cached_answer,
-            "inventory_source": "redis-prompt-cache",
-            "server_port": PORT,
+            "inventory_source": "redis-exact-cache",
+            "server_port": config.PORT,
             "latency_ms": round((time.time() - start) * 1000, 2),
-            "mode": "gemini-3.5-flash-lite",
+            "mode": config.LLM_MODEL,
         }
 
-    # 2. Retrieval step (live inventory from Redis/Postgres)
+    # Tier 2: Semantic cache hit (match by meaning)
+    query_vec = await asyncio.to_thread(ai_cache.get_embedding, normalized_q)
+    semantic_answer, best_score = ai_cache.find_semantic_cached_answer(normalized_q, query_vec)
+    if semantic_answer:
+        return {
+            "question": q,
+            "answer": semantic_answer,
+            "inventory_source": "redis-semantic-cache",
+            "similarity": round(best_score, 4),
+            "server_port": config.PORT,
+            "latency_ms": round((time.time() - start) * 1000, 2),
+            "mode": config.LLM_MODEL,
+        }
+
+    # Tier 3: Cold miss — ground with live inventory & call Gemini
     products, source = fetch_products_with_cache()
-    catalog_text = "\n".join(
-        f"- {p['name']}: Rs. {p['price']}" for p in products
-    )
-
-    # 3. Grounded prompt
-    prompt = f"""You are a helpful kirana store assistant.
-Answer the customer's question using ONLY the inventory and prices below.
-If an item is not listed, say it is out of stock. Keep the answer concise (1-2 sentences).
-
-Inventory:
-{catalog_text}
-
-Customer question: {q}"""
-
-    # 4. Real LLM call (offloaded to thread so event loop stays responsive)
-    def call_gemini():
-        response = client.models.generate_content(
-            model="gemini-3.5-flash-lite",
-            contents=prompt,
-        )
-        return response.text
-
-    answer = (await asyncio.to_thread(call_gemini)).strip()
-
-    # 5. Store answer in Redis for 60 seconds
-    cache.set(cache_key, answer, ex=60)
-    latency_ms = round((time.time() - start) * 1000, 1)
+    answer = await asyncio.to_thread(ai_cache.generate_grounded_answer, q, products)
+    ai_cache.save_to_caches(normalized_q, query_vec, answer)
 
     return {
         "question": q,
         "answer": answer,
         "inventory_source": source,
-        "server_port": PORT,
-        "latency_ms": latency_ms,
-        "mode": "gemini-3.5-flash-lite",
+        "server_port": config.PORT,
+        "latency_ms": round((time.time() - start) * 1000, 1),
+        "mode": config.LLM_MODEL,
     }
