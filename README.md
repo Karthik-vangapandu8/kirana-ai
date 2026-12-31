@@ -1,36 +1,40 @@
 # kirana-ai
 
-An e-commerce storefront and AI shopping assistant, scaled from a single crashing server to a distributed, multi-worker system.
+An e-commerce storefront and AI shopping assistant, scaled from a single crashing server to a distributed, containerized, self-healing microservice on Kubernetes.
 
-Built with **FastAPI**, **PostgreSQL**, **Redis**, **Nginx**, and **Google Gemini** (`gemini-3.5-flash-lite` + `gemini-embedding-001`).
+Built with **FastAPI**, **PostgreSQL**, **Redis**, **Nginx**, **Docker**, **Kubernetes**, and **Google Gemini** (`gemini-3.5-flash-lite` + `gemini-embedding-001`).
 
 ---
 
 ## Architecture Overview
 
-Traffic enters through **Nginx** on port `8000` and is load-balanced **50/50** across stateless **Uvicorn/FastAPI** workers (`8001` and `8002`) sharing a single **Redis** cache and **PostgreSQL** database.
+In local production mode, traffic enters through a **Kubernetes Service (`kirana-ai-service`)** on port `8000` and routes across stateless **Uvicorn/FastAPI** pods sharing external **Redis** and **PostgreSQL** instances via `host.docker.internal`, with credentials managed as a Kubernetes `Secret` (`kirana-env`).
 
 ```text
-Client → Nginx (:8000) → [ Uvicorn Worker :8001 | Uvicorn Worker :8002 ]
-                                  │                        │
-                                  ├── Tier 1: Redis Exact Cache (~5 ms)
-                                  ├── Tier 2: Redis Semantic Cache + Quantity Guard (~0.6–1.0 s)
-                                  └── Tier 3: Grounded RAG (Postgres/Redis Catalog → Gemini 3.5 Flash-Lite)
+Client → Kubernetes Service (:8000) → [ Pod 1 (FastAPI) | Pod 2 (FastAPI) ]
+                                             │                  │
+                                             ├── Tier 1: Redis Exact Cache (~2.8–5 ms)
+                                             ├── Tier 2: Redis Semantic Cache + Quantity Guard (~0.6–1.0 s)
+                                             └── Tier 3: Grounded RAG (Postgres/Redis Catalog → Gemini 3.5 Flash-Lite)
 ```
 
+*(Earlier milestones `v0.4.0`–`v0.6.0` also support running stateless workers directly behind **Nginx** on port `8000`.)*
+
 ### Modular Structure (`app/`)
-- **`config.py`** — Loads environment variables from `app/.env` (`DB_*`, `GEMINI_API_KEY`, model names, TTLs, and similarity thresholds).
+- **`config.py`** — Loads environment variables from `app/.env` or Kubernetes `Secret` (`DB_*`, `REDIS_HOST`, `GEMINI_API_KEY`, model names, TTLs, and similarity thresholds).
 - **`db.py`** — Manages the PostgreSQL `ThreadedConnectionPool` and shared Redis client.
 - **`ai_cache.py`** — Handles `gemini-embedding-001` vector generation, cosine similarity matching, the **deterministic quantity guard**, and grounded `gemini-3.5-flash-lite` inference.
 - **`main.py`** — Exposes the FastAPI routes and orchestrates the three-tier cache-aside lookup.
+- **`Dockerfile`** — Containerizes the FastAPI/Uvicorn service for local Docker and Kubernetes deployment.
 
 ---
 
 ## Key Features
 
+- **Kubernetes Self-Healing & Scaling:** Runs 2 stateless FastAPI replicas behind a Kubernetes `Service`. Verified automatic pod replacement on deletion while the surviving replica continues serving traffic with `0` restarts.
 - **Horizontal Scaling & Failover:** Stateless workers behind Nginx handle 200 concurrent bursts with **0 failed requests** and zero-downtime failover when a worker exits mid-flight.
 - **Three-Tier Caching Pipeline:**
-  1. **Exact Match (`redis-prompt-cache`):** Serves identical questions directly from Redis in **~5 ms** with 0 LLM tokens.
+  1. **Exact Match (`redis-exact-cache` / `redis-prompt-cache`):** Serves identical questions directly from Redis in **~2.8–5 ms** with 0 LLM tokens.
   2. **Semantic Match (`redis-semantic-cache`):** Matches rephrased questions across workers using cosine similarity (threshold `0.88`) via `gemini-embedding-001`, bypassing PostgreSQL and the LLM.
   3. **Grounded RAG (`postgres-db` / `redis-cache`):** Feeds live catalog prices directly into `gemini-3.5-flash-lite` so answers stay anchored to real inventory.
 - **Deterministic Quantity Guard:** Extracts normalized numbers and number-words (`"two"` → `"2"`) before accepting a semantic cache hit. Prevents high-similarity false positives (e.g., serving a `"2 Maggi"` total of `Rs. 56.0` for a `"3 Maggi"` query scored at `0.9882` similarity).
@@ -47,54 +51,47 @@ Full measured results live in [`BENCHMARKS.md`](./BENCHMARKS.md).
 | **v0.5.0** | Exact prompt cache hit (`/ask`) | `785.3 ms` → **`5.28 ms`** (~149× faster, 0 LLM tokens) |
 | **v0.6.0** | Semantic cache hit across workers (`0.9503` similarity) | `5526.9 ms` → **`1048.73 ms`** (~5.3× faster, skipped DB & LLM) |
 | **v0.6.0** | Quantity guard (`"2 Maggi"` vs `"3 Maggi"`) | Blocked stale `Rs. 56.0` (`0.9882` sim) → recalculated **`Rs. 70.0`** |
+| **v0.7.0** | Kubernetes (`kind`) cold vs. warm exact cache | `4987.3 ms` (`postgres-db`) → **`2.81 ms`** (`redis-exact-cache`, ~1,775× faster) |
+| **v0.7.0** | Kubernetes self-healing (`kubectl delete pod`) | Delete API call `1.516s`; surviving pod stayed `1/1 Running`, replacement reached `1/1 Running` automatically |
 
 ---
 
-## Running Locally
+## Running on Kubernetes (Local `kind` / Docker Desktop)
 
-### 1. Start Infrastructure (PostgreSQL, Redis, Nginx)
+### 1. Start Infrastructure (PostgreSQL & Redis)
 ```bash
-cd kirana-ai
 docker compose up -d
 ```
 
-### 2. Configure Environment (`app/.env`)
+### 2. Configure Environment (`app/.env`) & Create Secret
 ```env
 DB_USER=kirana
 DB_PASSWORD=kiranapass
 DB_NAME=kirana_db
+DB_HOST=host.docker.internal
+REDIS_HOST=host.docker.internal
 GEMINI_API_KEY=your_gemini_api_key
 ```
+```bash
+kubectl create secret generic kirana-env --from-env-file=app/.env
+```
 
-### 3. Start Stateless Workers (two terminals)
+### 3. Build, Import, and Deploy
+```bash
+docker build -t kirana-ai:v0.7.0 ./app
+docker save kirana-ai:v0.7.0 | docker exec -i desktop-control-plane ctr -n k8s.io images import -
+kubectl apply -f k8s/kirana-deployment.yaml
+kubectl get pods -w
+```
+
+### 4. Forward Port & Test
 ```bash
 # Terminal 1
-cd kirana-ai/app
-PORT=8001 uvicorn main:app --host 0.0.0.0 --port 8001 --reload
+kubectl port-forward svc/kirana-ai-service 8000:8000
 
-# Terminal 2
-cd kirana-ai/app
-PORT=8002 uvicorn main:app --host 0.0.0.0 --port 8002 --reload
-```
-
-### 4. Test the Three-Tier Cache
-```bash
-# 1. Cold miss (seeds exact + semantic cache)
+# Terminal 2 — Cold miss (seeds exact + semantic cache)
 curl -s "http://127.0.0.1:8000/ask?q=I+want+2+Maggi+and+1+Tata+Salt,+what+is+the+total?" | python3 -m json.tool
 
-# 2. Rephrased, same quantities (semantic cache hit)
-curl -s "http://127.0.0.1:8000/ask?q=How+much+for+two+Maggi+noodles+and+one+Tata+salt?" | python3 -m json.tool
-
-# 3. Different quantity (blocked by quantity guard, recalculated)
-curl -s "http://127.0.0.1:8000/ask?q=I+want+3+Maggi+and+1+Tata+Salt,+what+is+the+total?" | python3 -m json.tool
+# Repeat for exact cache hit (~2.8 ms)
+curl -s "http://127.0.0.1:8000/ask?q=I+want+2+Maggi+and+1+Tata+Salt,+what+is+the+total?" | python3 -m json.tool
 ```
-
----
-
-## Roadmap
-- [x] **v0.4.0** — Nginx load balancing, stateless workers, failover, and Redis cache-aside
-- [x] **v0.5.0** — Grounded RAG `/ask` endpoint with exact prompt caching (`gemini-3.5-flash-lite`)
-- [x] **v0.6.0** — Modular architecture, semantic caching (`gemini-embedding-001`), and quantity guard
-- [ ] **v0.7.0** — Write operations (`PATCH /products/{id}/price`) with automatic Redis cache invalidation
-- [ ] **v0.8.0** — Async queue / background workers, rate limiting, and LLM timeout fallbacks
-- [ ] **v1.0.0** — Local Kubernetes deployment with self-healing and replica autoscaling
