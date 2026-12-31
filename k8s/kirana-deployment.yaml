@@ -1,0 +1,35 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kirana-ai
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: kirana-ai
+  template:
+    metadata:
+      labels:
+        app: kirana-ai
+    spec:
+      containers:
+        - name: kirana-ai
+          image: kirana-ai:v0.7.0
+          imagePullPolicy: Never
+          ports:
+            - containerPort: 8000
+          envFrom:
+            - secretRef:
+                name: kirana-env
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kirana-ai-service
+spec:
+  type: LoadBalancer
+  selector:
+    app: kirana-ai
+  ports:
+    - port: 8000
+      targetPort: 8000
